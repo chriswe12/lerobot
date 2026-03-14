@@ -14,6 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -32,6 +33,8 @@ from lerobot.processor import (
     TransitionKey,
 )
 from lerobot.utils.rotation import Rotation
+
+logger = logging.getLogger(__name__)
 
 
 @ProcessorStepRegistry.register("ee_reference_and_delta")
@@ -117,6 +120,10 @@ class EEReferenceAndDelta(RobotActionProcessorStep):
                 if not self._prev_enabled or self.reference_ee_pose is None:
                     self.reference_ee_pose = t_curr.copy()
                 ref = self.reference_ee_pose if self.reference_ee_pose is not None else t_curr
+            elif self._prev_enabled and self._command_when_disabled is not None:
+                # Continue integrating from the previous commanded EE pose so small IK
+                # tracking errors do not accumulate into the next target.
+                ref = self._command_when_disabled.copy()
 
             delta_p = np.array(
                 [
@@ -227,7 +234,11 @@ class EEBoundsAndSafety(RobotActionProcessorStep):
             n = float(np.linalg.norm(dpos))
             if n > self.max_ee_step_m and n > 0:
                 pos = self._last_pos + dpos * (self.max_ee_step_m / n)
-                raise ValueError(f"EE jump {n:.3f}m > {self.max_ee_step_m}m")
+                logger.warning(
+                    "Clamped EE jump from %.3fm to %.3fm",
+                    n,
+                    self.max_ee_step_m,
+                )
 
         self._last_pos = pos
 

@@ -92,7 +92,8 @@ from lerobot.processor import (
     RobotAction,
     RobotObservation,
     RobotProcessorPipeline,
-    make_default_processors,
+    make_processors,
+    SOFollowerEEProcessorConfig,
 )
 from lerobot.processor.rename_processor import rename_stats
 from lerobot.robots import (  # noqa: F401
@@ -194,6 +195,7 @@ class DatasetRecordConfig:
 class RecordConfig:
     robot: RobotConfig
     dataset: DatasetRecordConfig
+    processor: SOFollowerEEProcessorConfig | None = None
     # Whether to control the robot with a teleoperator
     teleop: TeleoperatorConfig | None = None
     # Whether to control the robot with a policy
@@ -418,14 +420,18 @@ def record(cfg: RecordConfig) -> LeRobotDataset:
     robot = make_robot_from_config(cfg.robot)
     teleop = make_teleoperator_from_config(cfg.teleop) if cfg.teleop is not None else None
 
-    teleop_action_processor, robot_action_processor, robot_observation_processor = make_default_processors()
+    teleop_action_processor, robot_action_processor, robot_observation_processor = make_processors(
+        teleop,
+        robot,
+        processor_cfg=cfg.processor,
+    )
+
+    action_feature_source = teleop.action_features if teleop is not None else robot.action_features
 
     dataset_features = combine_feature_dicts(
         aggregate_pipeline_dataset_features(
             pipeline=teleop_action_processor,
-            initial_features=create_initial_features(
-                action=robot.action_features
-            ),  # TODO(steven, pepijn): in future this should be come from teleop or policy
+            initial_features=create_initial_features(action=action_feature_source),
             use_videos=cfg.dataset.video,
         ),
         aggregate_pipeline_dataset_features(

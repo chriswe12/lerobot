@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from pathlib import Path
+
 import numpy as np
 
 
@@ -39,6 +41,8 @@ class RobotKinematics:
                 "placo is required for RobotKinematics. "
                 "Please install the optional dependencies of `kinematics` in the package."
             ) from e
+
+        urdf_path = str(Path(urdf_path).expanduser().resolve())
 
         self.robot = placo.RobotWrapper(urdf_path)
         self.solver = placo.KinematicsSolver(self.robot)

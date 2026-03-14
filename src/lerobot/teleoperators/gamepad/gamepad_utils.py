@@ -15,8 +15,87 @@
 # limitations under the License.
 
 import logging
+import time
+from dataclasses import dataclass, replace
+from statistics import median
+from typing import Mapping
 
 from ..utils import TeleopEvents
+
+
+@dataclass(frozen=True)
+class GamepadProfile:
+    left_x_axis: int = 0
+    left_y_axis: int = 1
+    right_y_axis: int = 3
+    success_button: int = 3
+    failure_button: int = 0
+    rerecord_button: int = 2
+    exit_button: int = 1
+    intervention_button: int | None = 5
+    close_gripper_button: int | None = None
+    open_gripper_button: int | None = None
+    close_gripper_axis: int | None = None
+    open_gripper_axis: int | None = None
+    trigger_press_threshold: float = 0.5
+
+
+def get_gamepad_profile(name: str | None, *, num_axes: int = 0) -> GamepadProfile:
+    normalized_name = (name or "").lower()
+
+    if any(token in normalized_name for token in ("xbox", "microsoft")):
+        return GamepadProfile(
+            right_y_axis=4 if num_axes >= 5 else 3,
+            close_gripper_axis=2 if num_axes >= 3 else None,
+            open_gripper_axis=5 if num_axes >= 6 else None,
+        )
+
+    if any(token in normalized_name for token in ("ps4", "ps5", "playstation", "dualshock", "dualsense")):
+        return GamepadProfile(
+            right_y_axis=3,
+            close_gripper_axis=4 if num_axes >= 5 else None,
+            open_gripper_axis=5 if num_axes >= 6 else None,
+        )
+
+    return GamepadProfile()
+
+
+def _parse_axis_mapping(mapping: Mapping[str, str], name: str, *, default: int | None = None) -> int | None:
+    value = mapping.get(name)
+    if value is None or not value.startswith("a"):
+        return default
+    return int(value[1:])
+
+
+def _parse_button_mapping(mapping: Mapping[str, str], name: str, *, default: int | None = None) -> int | None:
+    value = mapping.get(name)
+    if value is None or not value.startswith("b"):
+        return default
+    return int(value[1:])
+
+
+def get_gamepad_profile_from_mapping(mapping: Mapping[str, str] | None) -> GamepadProfile | None:
+    if not mapping:
+        return None
+
+    base = GamepadProfile()
+    return replace(
+        base,
+        left_x_axis=_parse_axis_mapping(mapping, "leftx", default=base.left_x_axis) or 0,
+        left_y_axis=_parse_axis_mapping(mapping, "lefty", default=base.left_y_axis) or 0,
+        right_y_axis=_parse_axis_mapping(mapping, "righty", default=base.right_y_axis) or 0,
+        success_button=_parse_button_mapping(mapping, "y", default=base.success_button) or 0,
+        failure_button=_parse_button_mapping(mapping, "a", default=base.failure_button) or 0,
+        rerecord_button=_parse_button_mapping(mapping, "x", default=base.rerecord_button) or 0,
+        exit_button=_parse_button_mapping(mapping, "b", default=base.exit_button) or 0,
+        intervention_button=_parse_button_mapping(
+            mapping,
+            "rightshoulder",
+            default=base.intervention_button,
+        ),
+        close_gripper_axis=_parse_axis_mapping(mapping, "lefttrigger"),
+        open_gripper_axis=_parse_axis_mapping(mapping, "righttrigger"),
+    )
 
 
 class InputController:
@@ -39,6 +118,7 @@ class InputController:
         self.intervention_flag = False
         self.open_gripper_command = False
         self.close_gripper_command = False
+        self.quit_requested = False
 
     def start(self):
         """Start the controller and initialize resources."""
@@ -75,6 +155,11 @@ class InputController:
         status = self.episode_end_status
         self.episode_end_status = None  # Reset after reading
         return status
+
+    def consume_quit_requested(self) -> bool:
+        quit_requested = self.quit_requested
+        self.quit_requested = False
+        return quit_requested
 
     def should_intervene(self):
         """Return True if intervention flag was set."""
@@ -202,6 +287,9 @@ class GamepadController(InputController):
         super().__init__(x_step_size, y_step_size, z_step_size)
         self.deadzone = deadzone
         self.joystick = None
+        self.profile = GamepadProfile()
+        self.controller_mapping = None
+        self.axis_center_offsets: dict[int, float] = {}
         self.intervention_flag = False
 
     def start(self):
@@ -218,15 +306,87 @@ class GamepadController(InputController):
 
         self.joystick = pygame.joystick.Joystick(0)
         self.joystick.init()
+        self.controller_mapping = self._get_controller_mapping()
+        self.profile = (
+            get_gamepad_profile_from_mapping(self.controller_mapping)
+            or get_gamepad_profile(self.joystick.get_name(), num_axes=self.joystick.get_numaxes())
+        )
+        self._calibrate_axis_centers()
         logging.info(f"Initialized gamepad: {self.joystick.get_name()}")
 
         print("Gamepad controls:")
         print("  Left analog stick: Move in X-Y plane")
         print("  Right analog stick (vertical): Move in Z axis")
+        if self.profile.close_gripper_axis is not None and self.profile.close_gripper_button is not None:
+            print("  Left trigger / left bumper: Close gripper")
+        elif self.profile.close_gripper_axis is not None:
+            print("  Left trigger: Close gripper")
+        elif self.profile.close_gripper_button is not None:
+            print("  Left bumper: Close gripper")
+        if self.profile.open_gripper_axis is not None and self.profile.open_gripper_button is not None:
+            print("  Right trigger / right bumper: Open gripper")
+        elif self.profile.open_gripper_axis is not None:
+            print("  Right trigger: Open gripper")
+        elif self.profile.open_gripper_button is not None:
+            print("  Right bumper: Open gripper")
         print("  B/Circle button: Exit")
         print("  Y/Triangle button: End episode with SUCCESS")
         print("  A/Cross button: End episode with FAILURE")
         print("  X/Square button: Rerecord episode")
+
+    def _get_controller_mapping(self) -> Mapping[str, str] | None:
+        try:
+            from pygame._sdl2 import controller as sdl_controller
+
+            sdl_controller.init()
+            if sdl_controller.get_count() == 0 or not sdl_controller.is_controller(0):
+                return None
+
+            controller = sdl_controller.Controller(0)
+            controller.init()
+            try:
+                return controller.get_mapping()
+            finally:
+                controller.quit()
+        except Exception:
+            return None
+
+    def _calibrate_axis_centers(
+        self,
+        *,
+        sample_count: int = 20,
+        sample_interval_s: float = 0.01,
+        max_center_offset: float = 0.25,
+    ) -> None:
+        if self.joystick is None:
+            return
+
+        axis_ids = {
+            axis_idx
+            for axis_idx in (
+                self.profile.left_x_axis,
+                self.profile.left_y_axis,
+                self.profile.right_y_axis,
+            )
+            if axis_idx is not None
+        }
+        if not axis_ids:
+            return
+
+        import pygame
+
+        axis_samples = {axis_idx: [] for axis_idx in axis_ids}
+        for _ in range(sample_count):
+            pygame.event.pump()
+            for axis_idx in axis_ids:
+                axis_samples[axis_idx].append(float(self.joystick.get_axis(axis_idx)))
+            time.sleep(sample_interval_s)
+
+        self.axis_center_offsets = {
+            axis_idx: offset
+            for axis_idx, values in axis_samples.items()
+            if abs(offset := float(median(values))) < max_center_offset
+        }
 
     def stop(self):
         """Clean up pygame resources."""
@@ -244,39 +404,57 @@ class GamepadController(InputController):
 
         for event in pygame.event.get():
             if event.type == pygame.JOYBUTTONDOWN:
-                if event.button == 3:
-                    self.episode_end_status = TeleopEvents.SUCCESS
-                # A button (1) for failure
-                elif event.button == 1:
-                    self.episode_end_status = TeleopEvents.FAILURE
-                # X button (0) for rerecord
-                elif event.button == 0:
-                    self.episode_end_status = TeleopEvents.RERECORD_EPISODE
-
-                # RB button (6) for closing gripper
-                elif event.button == 6:
-                    self.close_gripper_command = True
-
-                # LT button (7) for opening gripper
-                elif event.button == 7:
-                    self.open_gripper_command = True
+                self._handle_button_down(event.button)
 
             # Reset episode status on button release
             elif event.type == pygame.JOYBUTTONUP:
-                if event.button in [0, 2, 3]:
-                    self.episode_end_status = None
+                self._handle_button_up(event.button)
 
-                elif event.button == 6:
-                    self.close_gripper_command = False
+        self._update_realtime_state()
 
-                elif event.button == 7:
-                    self.open_gripper_command = False
+    def _handle_button_down(self, button_idx: int) -> None:
+        if button_idx == self.profile.success_button:
+            self.episode_end_status = TeleopEvents.SUCCESS
+        elif button_idx == self.profile.failure_button:
+            self.episode_end_status = TeleopEvents.FAILURE
+        elif button_idx == self.profile.rerecord_button:
+            self.episode_end_status = TeleopEvents.RERECORD_EPISODE
+        elif button_idx == self.profile.exit_button:
+            self.quit_requested = True
 
-            # Check for RB button (typically button 5) for intervention flag
-            if self.joystick.get_button(5):
-                self.intervention_flag = True
-            else:
-                self.intervention_flag = False
+    def _handle_button_up(self, button_idx: int) -> None:
+        if button_idx in {
+            self.profile.success_button,
+            self.profile.failure_button,
+            self.profile.rerecord_button,
+        }:
+            self.episode_end_status = None
+
+    def _get_axis_value(self, axis_idx: int | None) -> float:
+        if self.joystick is None or axis_idx is None:
+            return 0.0
+        if axis_idx >= self.joystick.get_numaxes():
+            return 0.0
+        return float(self.joystick.get_axis(axis_idx)) - self.axis_center_offsets.get(axis_idx, 0.0)
+
+    def _is_button_pressed(self, button_idx: int | None) -> bool:
+        if self.joystick is None or button_idx is None:
+            return False
+        if button_idx >= self.joystick.get_numbuttons():
+            return False
+        return bool(self.joystick.get_button(button_idx))
+
+    def _is_trigger_pressed(self, axis_idx: int | None) -> bool:
+        return self._get_axis_value(axis_idx) > self.profile.trigger_press_threshold
+
+    def _update_realtime_state(self) -> None:
+        self.intervention_flag = self._is_button_pressed(self.profile.intervention_button)
+        self.close_gripper_command = self._is_button_pressed(
+            self.profile.close_gripper_button
+        ) or self._is_trigger_pressed(self.profile.close_gripper_axis)
+        self.open_gripper_command = self._is_button_pressed(
+            self.profile.open_gripper_button
+        ) or self._is_trigger_pressed(self.profile.open_gripper_axis)
 
     def get_deltas(self):
         """Get the current movement deltas from gamepad state."""
@@ -284,19 +462,16 @@ class GamepadController(InputController):
 
         try:
             # Read joystick axes
-            # Left stick X and Y (typically axes 0 and 1)
-            y_input = self.joystick.get_axis(0)  # Up/Down (often inverted)
-            x_input = self.joystick.get_axis(1)  # Left/Right
-
-            # Right stick Y (typically axis 3 or 4)
-            z_input = self.joystick.get_axis(3)  # Up/Down for Z
+            x_input = self._get_axis_value(self.profile.left_x_axis)
+            y_input = self._get_axis_value(self.profile.left_y_axis)
+            z_input = self._get_axis_value(self.profile.right_y_axis)
 
             # Apply deadzone to avoid drift
             x_input = 0 if abs(x_input) < self.deadzone else x_input
             y_input = 0 if abs(y_input) < self.deadzone else y_input
             z_input = 0 if abs(z_input) < self.deadzone else z_input
 
-            # Calculate deltas (note: may need to invert axes depending on controller)
+            # Calculate deltas.
             delta_x = -x_input * self.x_step_size  # Forward/backward
             delta_y = -y_input * self.y_step_size  # Left/right
             delta_z = -z_input * self.z_step_size  # Up/down
@@ -452,7 +627,7 @@ class GamepadControllerHID(InputController):
 
     def get_deltas(self):
         """Get the current movement deltas from gamepad state."""
-        # Calculate deltas - invert as needed based on controller orientation
+        # Calculate deltas.
         delta_x = -self.left_x * self.x_step_size  # Forward/backward
         delta_y = -self.left_y * self.y_step_size  # Left/right
         delta_z = -self.right_y * self.z_step_size  # Up/down

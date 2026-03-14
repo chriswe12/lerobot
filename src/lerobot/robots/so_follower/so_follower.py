@@ -17,10 +17,12 @@
 import logging
 import time
 from functools import cached_property
+from pprint import pformat
 from typing import TypeAlias
 
 from lerobot.cameras.utils import make_cameras_from_configs
 from lerobot.motors import Motor, MotorCalibration, MotorNormMode
+from lerobot.motors.motors_bus import MIN_CALIBRATION_RANGE_SPAN, find_too_small_calibration_ranges
 from lerobot.motors.feetech import (
     FeetechMotorsBus,
     OperatingMode,
@@ -93,7 +95,24 @@ class SOFollower(Robot):
         """
 
         self.bus.connect()
-        if not self.is_calibrated and calibrate:
+        invalid_ranges = find_too_small_calibration_ranges(self.calibration)
+        force_calibration = False
+        if invalid_ranges:
+            message = (
+                f"Calibration file {self.calibration_fpath} has implausibly small joint ranges:\n"
+                f"{pformat(invalid_ranges)}\n"
+                f"Re-run calibration and fully move each joint through its range, especially the gripper. "
+                f"Each joint needs at least {MIN_CALIBRATION_RANGE_SPAN} ticks of motion."
+            )
+            if calibrate:
+                logger.warning(message)
+                self.calibration = {}
+                self.bus.calibration = {}
+                force_calibration = True
+            else:
+                raise ValueError(message)
+
+        if (force_calibration or not self.is_calibrated) and calibrate:
             logger.info(
                 "Mismatch between calibration values in the motor and the calibration file or no calibration file found"
             )

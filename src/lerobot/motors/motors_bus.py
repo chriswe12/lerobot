@@ -43,6 +43,8 @@ Value: TypeAlias = int | float
 
 logger = logging.getLogger(__name__)
 
+MIN_CALIBRATION_RANGE_SPAN = 8
+
 
 class MotorsBusBase(abc.ABC):
     """
@@ -177,6 +179,18 @@ class Motor:
     norm_mode: MotorNormMode
     motor_type_str: str | None = None
     recv_id: int | None = None
+
+
+def find_too_small_calibration_ranges(
+    calibration: dict[str, MotorCalibration],
+    *,
+    min_range_span: int = MIN_CALIBRATION_RANGE_SPAN,
+) -> dict[str, int]:
+    return {
+        motor: calibration[motor].range_max - calibration[motor].range_min
+        for motor in calibration
+        if calibration[motor].range_max - calibration[motor].range_min < min_range_span
+    }
 
 
 class PortHandler(Protocol):
@@ -832,6 +846,18 @@ class SerialMotorsBus(MotorsBusBase):
         same_min_max = [motor for motor in motor_names if mins[motor] == maxes[motor]]
         if same_min_max:
             raise ValueError(f"Some motors have the same min and max values:\n{pformat(same_min_max)}")
+
+        too_small_ranges = {
+            motor: maxes[motor] - mins[motor]
+            for motor in motor_names
+            if maxes[motor] - mins[motor] < MIN_CALIBRATION_RANGE_SPAN
+        }
+        if too_small_ranges:
+            raise ValueError(
+                "Some motors were not moved enough during calibration:\n"
+                f"{pformat(too_small_ranges)}\n"
+                f"Each motor needs at least {MIN_CALIBRATION_RANGE_SPAN} ticks of motion."
+            )
 
         return mins, maxes
 

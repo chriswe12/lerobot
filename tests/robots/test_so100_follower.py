@@ -19,6 +19,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from lerobot.motors import MotorCalibration
 from lerobot.robots.so_follower import (
     SO100Follower,
     SO100FollowerConfig,
@@ -109,3 +110,40 @@ def test_send_action(follower):
 
     goal_pos = {m: (i + 1) * 10 for i, m in enumerate(follower.bus.motors)}
     follower.bus.sync_write.assert_called_once_with("Goal_Position", goal_pos)
+
+
+def test_connect_forces_recalibration_when_gripper_range_is_too_small(follower):
+    follower.calibration = {
+        motor: MotorCalibration(
+            id=cfg.id,
+            drive_mode=0,
+            homing_offset=0,
+            range_min=2047 if motor == "gripper" else 0,
+            range_max=2048 if motor == "gripper" else 100,
+        )
+        for motor, cfg in follower.bus.motors.items()
+    }
+    follower.bus.calibration = follower.calibration.copy()
+    follower.bus.is_calibrated = True
+    follower.calibrate = MagicMock()
+
+    follower.connect(calibrate=True)
+
+    follower.calibrate.assert_called_once_with()
+
+
+def test_connect_raises_for_tiny_loaded_calibration_when_calibration_disabled(follower):
+    follower.calibration = {
+        motor: MotorCalibration(
+            id=cfg.id,
+            drive_mode=0,
+            homing_offset=0,
+            range_min=2047 if motor == "gripper" else 0,
+            range_max=2048 if motor == "gripper" else 100,
+        )
+        for motor, cfg in follower.bus.motors.items()
+    }
+    follower.bus.calibration = follower.calibration.copy()
+
+    with pytest.raises(ValueError, match="implausibly small joint ranges"):
+        follower.connect(calibrate=False)

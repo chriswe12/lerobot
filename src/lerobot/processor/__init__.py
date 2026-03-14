@@ -32,9 +32,11 @@ from .delta_action_processor import MapDeltaActionToRobotActionStep, MapTensorTo
 from .device_processor import DeviceProcessorStep
 from .factory import (
     make_default_processors,
+    make_processors,
     make_default_robot_action_processor,
     make_default_robot_observation_processor,
     make_default_teleop_action_processor,
+    SOFollowerEEProcessorConfig,
 )
 from .gym_action_processor import (
     Numpy2TorchActionProcessorStep,
@@ -94,6 +96,7 @@ __all__ = [
     "InfoProcessorStep",
     "InterventionActionProcessorStep",
     "make_default_processors",
+    "make_processors",
     "make_default_teleop_action_processor",
     "make_default_robot_action_processor",
     "make_default_robot_observation_processor",
@@ -115,6 +118,7 @@ __all__ = [
     "RewardClassifierProcessorStep",
     "RewardProcessorStep",
     "DataProcessorPipeline",
+    "SOFollowerEEProcessorConfig",
     "TimeLimitProcessorStep",
     "AddBatchDimensionProcessorStep",
     "RobotProcessorPipeline",

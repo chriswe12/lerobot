@@ -137,10 +137,11 @@ class GamepadTeleop(Teleoperator):
 
         # Check if intervention is active
         is_intervention = self.gamepad.should_intervene()
+        quit_requested = self.gamepad.consume_quit_requested()
 
         # Get episode end status
         episode_end_status = self.gamepad.get_episode_end_status()
-        terminate_episode = episode_end_status in [
+        terminate_episode = quit_requested or episode_end_status in [
             TeleopEvents.RERECORD_EPISODE,
             TeleopEvents.FAILURE,
         ]

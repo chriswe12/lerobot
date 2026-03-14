@@ -65,8 +65,10 @@ from lerobot.processor import (
     RobotAction,
     RobotObservation,
     RobotProcessorPipeline,
-    make_default_processors,
+    make_processors,
+    SOFollowerEEProcessorConfig,
 )
+from lerobot.processor.factory import EE_TELEOP_TYPES, SO_FOLLOWER_TYPES
 from lerobot.robots import (  # noqa: F401
     Robot,
     RobotConfig,
@@ -98,6 +100,7 @@ from lerobot.teleoperators import (  # noqa: F401
     so_leader,
     unitree_g1,
 )
+from lerobot.teleoperators.utils import TeleopEvents
 from lerobot.utils.import_utils import register_third_party_plugins
 from lerobot.utils.robot_utils import precise_sleep
 from lerobot.utils.utils import init_logging, move_cursor_up
@@ -114,12 +117,46 @@ class TeleoperateConfig:
     teleop_time_s: float | None = None
     # Display all cameras on screen
     display_data: bool = False
+    # Optional processor configuration for teleop setups that need kinematics (e.g. SO follower EE teleop)
+    processor: SOFollowerEEProcessorConfig | None = None
     # Display data on a remote Rerun server
     display_ip: str | None = None
     # Port of the remote Rerun server
     display_port: int | None = None
     # Whether to  display compressed images in Rerun
     display_compressed_images: bool = False
+
+
+EE_TELEOP_MAX_FPS = 20
+
+
+def _should_stop_teleoperation(teleop: Teleoperator) -> bool:
+    get_teleop_events = getattr(teleop, "get_teleop_events", None)
+    if get_teleop_events is None:
+        return False
+
+    teleop_events = get_teleop_events()
+    return any(
+        teleop_events.get(event, False)
+        for event in (
+            TeleopEvents.TERMINATE_EPISODE,
+            TeleopEvents.SUCCESS,
+            TeleopEvents.RERECORD_EPISODE,
+        )
+    )
+
+
+def _get_effective_fps(cfg: TeleoperateConfig) -> int:
+    teleop_type = getattr(cfg.teleop, "type", None)
+    robot_type = getattr(cfg.robot, "type", None)
+    if teleop_type in EE_TELEOP_TYPES and robot_type in SO_FOLLOWER_TYPES and cfg.fps > EE_TELEOP_MAX_FPS:
+        logging.info(
+            "Capping SO-follower end-effector teleoperation from %s Hz to %s Hz for more stable tracking.",
+            cfg.fps,
+            EE_TELEOP_MAX_FPS,
+        )
+        return EE_TELEOP_MAX_FPS
+    return cfg.fps
 
 
 def teleop_loop(
@@ -164,6 +201,8 @@ def teleop_loop(
 
         # Get teleop action
         raw_action = teleop.get_action()
+        if _should_stop_teleoperation(teleop):
+            return
 
         # Process teleop action through pipeline
         teleop_action = teleop_action_processor((raw_action, obs))
@@ -215,7 +254,12 @@ def teleoperate(cfg: TeleoperateConfig):
 
     teleop = make_teleoperator_from_config(cfg.teleop)
     robot = make_robot_from_config(cfg.robot)
-    teleop_action_processor, robot_action_processor, robot_observation_processor = make_default_processors()
+    effective_fps = _get_effective_fps(cfg)
+    teleop_action_processor, robot_action_processor, robot_observation_processor = make_processors(
+        teleop,
+        robot,
+        processor_cfg=cfg.processor,
+    )
 
     teleop.connect()
     robot.connect()
@@ -224,7 +268,7 @@ def teleoperate(cfg: TeleoperateConfig):
         teleop_loop(
             teleop=teleop,
             robot=robot,
-            fps=cfg.fps,
+            fps=effective_fps,
             display_data=cfg.display_data,
             duration=cfg.teleop_time_s,
             teleop_action_processor=teleop_action_processor,
@@ -237,8 +281,16 @@ def teleoperate(cfg: TeleoperateConfig):
     finally:
         if cfg.display_data:
             rr.rerun_shutdown()
-        teleop.disconnect()
-        robot.disconnect()
+        if teleop.is_connected:
+            try:
+                teleop.disconnect()
+            except Exception:
+                logging.exception("Failed to disconnect teleoperator cleanly")
+        if robot.is_connected:
+            try:
+                robot.disconnect()
+            except Exception:
+                logging.exception("Failed to disconnect robot cleanly")
 
 
 def main():
